@@ -6,7 +6,7 @@ carries the fork's change on top of it and is what gets built.
 
 ## What the fork changes
 
-Upstream has no host bridge for the web app. This fork adds `apps/wordcraft-web/src/host.rs`, a port of GridCraft's `host.rs` with the `wordcraft:` prefix, the command channel and the save confirmations (document saves ride WordCraft's own save tickets, `AsyncSaves`, so a save counts only when the host confirms it). Hooks in `web.rs` mirror GridCraft's upstream `web.rs`; `main.rs` declares the module; `Cargo.toml` adds the web-sys features `MessageEvent` and `UrlSearchParams`.
+Upstream has its own `?host=parent` bridge in `apps/wordcraft-web/src/host.rs` (ready, open, save, dirty, failed). The fork keeps it and adds a section at the end of that file, marked `xrm host extension`, as in GridCraft: the command channel (`wordcraft:command` → `wordcraft:result`, `host.save`, `host.state`), `protocol` in `ready`, and the save confirmations (document saves ride WordCraft's own save tickets, `AsyncSaves`, so a save counts only when the host confirms it). A few marked lines in the upstream part hand saves to that section, queue the parent's commands and let the bridge work from an opaque (sandboxed) origin; `web.rs` skips the start screen in host mode and calls the bridge's `sync` after each frame.
 
 Nothing else: no asset, no crate below the web app, no behaviour outside `?host=parent`. Without
 that flag the app is upstream's.
@@ -23,8 +23,7 @@ autosave needs. The protocol: `docs/craft-host-protocol.md` in the xrm repositor
 
 From the rxrmserver repository: `scripts/craft/sync.sh fetch`, `rebase [tag]`, `check`, `build`,
 `patches`, `push`. The fork touches upstream files only in the few places listed above, so a
-rebase conflict can only be there; the bridge itself is in files upstream does not have (or, in
-GridCraft, in a separate section). The bridge uses only the public API the app's own control
+rebase conflict can only be there; the fork's part of the bridge is in a separate section of `host.rs`. The bridge uses only the public API the app's own control
 channel, CLI and MCP use (`app.run`, the `Services` hooks), the most stable surface the project has.
 
 ## Licence and marks
