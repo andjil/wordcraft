@@ -69,15 +69,25 @@ impl Bridge {
         if js_sys::Object::is(&parent, &window) {
             return None;
         }
-        let origin = window.location().origin().ok()?;
-        // An opaque origin (a `file://` page in some browsers) can't be a `postMessage` target.
-        if origin == "null" {
-            return None;
-        }
-        // Reading another origin's location throws, which is `None` too.
-        if parent.location().origin().ok()? != origin {
-            return None;
-        }
+        // xrm: the platform frames the editor sandboxed without allow-same-origin, so this
+        // document's origin is opaque ("null") although its URL is on the server, and so is the
+        // parent's. A message to an opaque window must be addressed to "*", and one from it says
+        // "null": the parent is then known only as the window it is, which `listen` checks. A
+        // same-origin frame keeps upstream's checks.
+        let origin = if window.origin() == "null" {
+            "*".to_string()
+        } else {
+            let origin = window.location().origin().ok()?;
+            // An opaque origin (a `file://` page in some browsers) can't be a `postMessage` target.
+            if origin == "null" {
+                return None;
+            }
+            // Reading another origin's location throws, which is `None` too.
+            if parent.location().origin().ok()? != origin {
+                return None;
+            }
+            origin
+        };
         Some(Self { window, parent, origin, inbound: Rc::default(), pending: Rc::default(), saves: AsyncSaves::default() })
     }
 
@@ -139,7 +149,7 @@ impl Bridge {
         let origin = self.origin.clone();
         let inbound = self.inbound.clone();
         let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
-            if event.origin() != origin || !event.source().is_some_and(|s| js_sys::Object::is(&s, &parent)) {
+            if (origin != "*" && event.origin() != origin) || !event.source().is_some_and(|s| js_sys::Object::is(&s, &parent)) {
                 return;
             }
             let data = event.data();
