@@ -40,8 +40,10 @@ use std::sync::Mutex;
 use craft::host::{FileError, Files, PendingPick, PickId, PickRequest, Picked, WriteIntent};
 use craft::platform::browser_files::BrowserFiles;
 use craft::platform::open::{DroppedFile, IntakeSender};
-use craft::web_host::web::{FileData, Host, Message};
+use craft::web_host::web::{FileData, Message};
 use wordcraft_ui_egui::{Services, WordApp};
+
+use crate::xrm_host::{Inbound, Link}; // xrm
 
 /// The app id in the host messages (`wordcraft:ready`).
 const APP: &str = "wordcraft";
@@ -63,7 +65,7 @@ thread_local! {
 
 #[derive(Clone)]
 pub struct Bridge {
-    host: Rc<Host>,
+    host: Rc<Link>, // xrm: the crate's `Host`, or the xrm frame transport (`xrm_host`)
 }
 
 impl Bridge {
@@ -71,7 +73,7 @@ impl Bridge {
     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
     /// with downloads), or a parent on another origin.
     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
-        Some(Self { host: Rc::new(Host::connect(APP, canvas)?) })
+        Some(Self { host: Rc::new(Link::connect(APP, canvas)?) }) // xrm
     }
 
     /// Report unsaved changes to the host page, hear the files it sends, and let [`HostedFiles`]
@@ -155,6 +157,9 @@ impl Files for HostedFiles {
     }
 
     fn take_answer(&self, id: PickId) -> Option<Picked> {
+        if let Some(answer) = xrm_answer(id.0) {
+            return answer; // xrm: a document save waits for the page's confirmation
+        }
         if let Some(answer) = self.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0) {
             return Some(answer);
         }
@@ -162,6 +167,7 @@ impl Files for HostedFiles {
     }
 
     fn forget(&self, id: PickId) {
+        xrm_forget(id.0); // xrm
         if self.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.0).is_none() {
             self.inner.forget(id);
         }
@@ -185,6 +191,7 @@ impl Files for HostedFiles {
 
     fn save(&self, request: PickRequest, bytes: Vec<u8>) -> PickId {
         let name = request.file_name.clone().unwrap_or_else(|| DEFAULT_NAME.to_string());
+        let xrm_name = name.clone(); // xrm: for the held answer below
         let sent = BRIDGE.with(|b| match b.borrow().as_ref() {
             Some(bridge) => bridge.post_save(&name, &bytes, request.save_as),
             None => Err("no host page".to_string()),
@@ -201,7 +208,10 @@ impl Files for HostedFiles {
         // opens no picker and only yields an id, which is released and reused for this answer.
         let id = self.inner.pick(PickRequest::folder("hosted-save"));
         self.inner.forget(id);
-        self.answers.lock().unwrap_or_else(|e| e.into_inner()).insert(id.0, answer);
+        // xrm: a document save is answered once the page confirms it (`Bridge::sync`).
+        if let Some(answer) = xrm_hold(id.0, &xrm_name, answer) {
+            self.answers.lock().unwrap_or_else(|e| e.into_inner()).insert(id.0, answer);
+        }
         id
     }
 
@@ -212,5 +222,136 @@ impl Files for HostedFiles {
 
     fn browser_saves(&self) -> bool {
         true
+    }
+}
+
+// ── xrm host extension ───────────────────────────────────────────────────────────────────────
+// Everything below is the xrm fork's addition, kept apart from the upstream bridge above so that
+// upstream changes rebase cleanly; the transport is in `xrm_host.rs`. The same section, with its
+// app's prefix, lives in gridcraft-web and deckcraft-web; the protocol is documented in the xrm
+// repo (docs/craft-host-protocol.md).
+//
+// A document save (a format that keeps everything) handed to a framing page is answered only
+// when the page confirms it (`wordcraft:saved`), and fails on `wordcraft:save-failed` or after
+// [`ACK_TIMEOUT_MS`] of silence, so the document stays unsaved and the "Save changes?" prompt
+// behaves as with the browser's save picker.
+
+/// How long a document save waits for the page's `wordcraft:saved` before it counts as failed.
+const ACK_TIMEOUT_MS: f64 = 20_000.0;
+
+/// A document save handed to the page and not yet confirmed.
+struct PendingSave {
+    id: u64,
+    name: String,
+    /// What the save answers once the page confirms it.
+    answer: Picked,
+    /// `Date.now()` when it was handed over.
+    started: f64,
+}
+
+thread_local! {
+    static XRM_PENDING: RefCell<Vec<PendingSave>> = const { RefCell::new(Vec::new()) };
+    static XRM_DONE: RefCell<HashMap<u64, Picked>> = RefCell::new(HashMap::new());
+}
+
+/// Keep a document save's answer until the page confirms it: `None` when it is kept, else the
+/// answer to give now.
+fn xrm_hold(id: u64, name: &str, answer: Picked) -> Option<Picked> {
+    let framed = BRIDGE.with(|b| b.borrow().as_ref().is_some_and(|b| b.host.is_frame()));
+    if !framed || !matches!(answer, Picked::Saved { .. } | Picked::Downloaded(_)) || !wordcraft_ui_egui::keeps_everything(name) {
+        return Some(answer);
+    }
+    XRM_PENDING.with(|p| p.borrow_mut().push(PendingSave { id, name: name.to_string(), answer, started: js_sys::Date::now() }));
+    None
+}
+
+/// `Some(answer)` for a save this section holds: the answer once the page replied, `None` while
+/// it waits. `None` for any other id.
+fn xrm_answer(id: u64) -> Option<Option<Picked>> {
+    if let Some(answer) = XRM_DONE.with(|d| d.borrow_mut().remove(&id)) {
+        return Some(Some(answer));
+    }
+    XRM_PENDING.with(|p| p.borrow().iter().any(|s| s.id == id)).then_some(None)
+}
+
+fn xrm_forget(id: u64) {
+    XRM_PENDING.with(|p| p.borrow_mut().retain(|s| s.id != id));
+    XRM_DONE.with(|d| d.borrow_mut().remove(&id));
+}
+
+/// End the newest pending save of `name` (any pending save when the name is empty), with its
+/// answer or, given an error, as failed; false when there was none.
+fn xrm_finish(name: &str, failed: Option<String>) -> bool {
+    let Some(save) = XRM_PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        p.iter().rposition(|s| name.is_empty() || s.name == name).map(|i| p.remove(i))
+    }) else {
+        return false;
+    };
+    let answer = failed.map_or(save.answer, Picked::Failed);
+    XRM_DONE.with(|d| d.borrow_mut().insert(save.id, answer));
+    true
+}
+
+impl Bridge {
+    /// Frames ask for a repaint when the page's messages arrive.
+    pub fn xrm_wake(&self, wake: impl Fn() + 'static) {
+        self.host.set_wake(wake);
+    }
+
+    /// After each frame: the page's commands run and are answered, its confirmations end the
+    /// saves they belong to, and saves it never confirmed time out.
+    pub fn sync(&self, app: &mut WordApp) {
+        let mut answered = false;
+        for message in self.host.take_inbound() {
+            match message {
+                Inbound::Command { id, command, params } => {
+                    let result = Self::run_command(app, &command, params);
+                    self.host.post_result(&id, result);
+                }
+                Inbound::Saved { name } => {
+                    if xrm_finish(&name, None) {
+                        answered = true;
+                    } else {
+                        log::debug!("the page stored {name}");
+                    }
+                }
+                Inbound::SaveFailed { name, error } => {
+                    log::error!("the page couldn't store {name}: {error}");
+                    if xrm_finish(&name, Some(error.clone())) {
+                        answered = true;
+                    } else {
+                        app.status(format!("Couldn't store {name}: {error}"));
+                    }
+                }
+            }
+        }
+        let now = js_sys::Date::now();
+        let expired: Vec<String> =
+            XRM_PENDING.with(|p| p.borrow().iter().filter(|s| now - s.started > ACK_TIMEOUT_MS).map(|s| s.name.clone()).collect());
+        for name in expired {
+            log::error!("the page didn't confirm the save of {name}");
+            answered |= xrm_finish(&name, Some("the page didn't confirm the save".to_string()));
+        }
+        if answered {
+            // The app reads the answers in its next frame.
+            self.host.wake();
+        }
+    }
+
+    /// `host.*` commands are the bridge's own; anything else is one of WordCraft's commands
+    /// (`crates/engine/src/cmd/*`, the UI commands), as the control channel runs them.
+    fn run_command(app: &mut WordApp, command: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        match command {
+            // Save hands the document to the page (`HostedFiles::save`) exactly as File › Save does.
+            "host.save" => app.run("file.save", params),
+            "host.state" => Ok(serde_json::json!({
+                "dirty": app.session.dirty,
+                "title": app.session.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()),
+                "pendingSaves": XRM_PENDING.with(|p| p.borrow().len()),
+                "protocol": crate::xrm_host::PROTOCOL,
+            })),
+            other => app.run(other, params),
+        }
     }
 }

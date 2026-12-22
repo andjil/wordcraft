@@ -124,6 +124,7 @@ pub fn start() {
                     let mut services = services(&host, ctx.clone(), dirty, messages.clone(), intake);
                     if let Some(bridge) = &app_bridge {
                         bridge.connect(&mut services, sender.clone());
+                        bridge.xrm_wake(waker(&ctx)); // xrm
                     }
                     let requests = crate::api::install(ctx.clone());
                     let mut app =
@@ -138,7 +139,8 @@ pub fn start() {
                         app.session.set_document(doc);
                     }
                     // No document to show: start on File › Home, as the desktop app does (#766).
-                    if !sample {
+                    // xrm: in host mode the parent opens a document or saves the blank one; no start screen.
+                    if !sample && app_bridge.is_none() {
                         app.start_screen();
                     }
                     // The host's name for the user signs this visit's work, but isn't stored as the
@@ -151,7 +153,7 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
-                    Ok(Box::new(WebShell { app, sender, messages, settings, author }))
+                    Ok(Box::new(WebShell { app, sender, messages, settings, author, bridge: app_bridge.clone() }))
                 }),
             )
             .await;
@@ -201,6 +203,8 @@ struct WebShell {
     settings: SharedSettings<Prefs>,
     /// Set when a host page named the user: its name is not kept in the stored preferences.
     author: Option<crate::prefs::HostAuthor>,
+    /// xrm: the host bridge, run after each frame (`host::Bridge::sync`).
+    bridge: Option<crate::host::Bridge>,
 }
 
 impl eframe::App for WebShell {
@@ -243,6 +247,9 @@ impl eframe::App for WebShell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // No `embed::before_ui`: it fits and routes a native window, and the page's canvas is neither.
         self.app.ui(ui);
+        if let Some(bridge) = &self.bridge {
+            bridge.sync(&mut self.app); // xrm
+        }
     }
 }
 
